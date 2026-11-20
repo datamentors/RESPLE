@@ -5,6 +5,7 @@
 #include <bondcpp/bond.hpp>
 #include <std_msgs/msg/int64.hpp>
 #include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/point_cloud.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
@@ -21,6 +22,7 @@
 #include <unistd.h>
 #include <thread>
 #include <mutex>
+#include <sstream>
 #include <boost/make_shared.hpp>
 #include <rclcpp/service.hpp>
 #include <std_srvs/srv/empty.hpp>
@@ -34,6 +36,7 @@
 #include "estimate_msgs/msg/spline.hpp"
 #include "estimate_msgs/msg/estimate.hpp"
 #include "Estimator.h"
+#include "InputWakeup.h"
 
 // Global rather than a RESPLE member because ikd-Tree spawns its own
 // background rebuild thread tied to this object's lifetime, independent of
@@ -57,6 +60,18 @@ public:
         bond_heartbeat_timeout_s_ = this->declare_parameter<double>("bond_heartbeat_timeout_s", 1.0);
     }
 
+    void request_processing_stop() {
+        running_ = false;
+        input_wakeup_.stop();
+    }
+
+    ~RESPLE() override {
+        request_processing_stop();
+        if (!join_processing_thread_with_timeout(5000)) {
+            _exit(1);
+        }
+    }
+
     CallbackReturn on_configure(const rclcpp_lifecycle::State &) override
     {
         readParameters();
@@ -65,6 +80,7 @@ public:
             sub_imu = this->create_subscription<sensor_msgs::msg::Imu>(imu_type, 2000000, std::bind(&RESPLE::getImuCallback, this, std::placeholders::_1));
         }
         pub_est = this->create_publisher<estimate_msgs::msg::Estimate>("est_window", 50);
+        pub_timing = this->create_publisher<std_msgs::msg::String>("~/processing_timing", 5);
         // transient_local so a late-joining subscriber (e.g. a freshly
         // respawned glim_ros checking "how long has resple actually been
         // running" before it starts consuming its stream) still gets this
@@ -148,6 +164,7 @@ public:
         pub_est->on_activate();
         pub_start_time->on_activate();
         pub_cur_scan->on_activate();
+        pub_timing->on_activate();
 
         // A reactivation on the same still-running process (bond broke but the
         // process didn't crash) needs to redo initFilter()/build a fresh local
@@ -158,13 +175,21 @@ public:
             lidar_data.mtx_pc.lock();
             lidar_data.pc_buff.clear();
             lidar_data.t_buff.clear();
+            lidar_data.arrival_buff.clear();
             lidar_data.mtx_pc.unlock();
             lidar_data.pt_buff.clear();
         }
         pc_world.clear();
         accum_nearest_points.clear();
+        {
+            std::lock_guard<std::mutex> lock(m_buff);
+            imu_int_buff.clear();
+        }
+        imu_buff.clear();
+        imu_meas.clear();
 
         processing_thread_finished_ = false;
+        input_wakeup_.start();
         running_ = true;
         processing_thread_ = std::make_shared<std::thread>(&RESPLE::processData, this);
 
@@ -205,6 +230,7 @@ public:
     {
         stop_bond();
         running_ = false;
+        input_wakeup_.stop();
         if (!join_processing_thread_with_timeout(5000)) {
             RCLCPP_ERROR(
                 this->get_logger(),
@@ -225,6 +251,7 @@ public:
         pub_est->on_deactivate();
         pub_start_time->on_deactivate();
         pub_cur_scan->on_deactivate();
+        pub_timing->on_deactivate();
         return CallbackReturn::SUCCESS;
     }
 
@@ -240,6 +267,7 @@ public:
         pub_est.reset();
         pub_start_time.reset();
         pub_cur_scan.reset();
+        pub_timing.reset();
         br.reset();
         lidars.clear();
         lidars_data.clear();
@@ -250,6 +278,7 @@ public:
     {
         stop_bond();
         running_ = false;
+        input_wakeup_.stop();
         if (!join_processing_thread_with_timeout(5000)) {
             RCLCPP_ERROR(
                 this->get_logger(),
@@ -264,19 +293,28 @@ public:
 
     void processData()
     {
-        rclcpp::Rate rate(20);
         int64_t max_spl_knots = 0;
         int64_t t_last_map_upd = 0;
         while (running_.load()) {
+            const auto generation = input_wakeup_.snapshot();
             for (auto& [lidar_name, lidar_data] : lidars_data) {
-                while (!lidar_data.t_buff.empty()) {
+                while (running_.load()) {
                     pcl::PointCloud<pcl::PointXYZINormal>::Ptr pc_frame(new pcl::PointCloud<pcl::PointXYZINormal>());
-                    lidar_data.mtx_pc.lock();
-                    pc_frame->points = lidar_data.pc_buff.front();
-                    lidar_data.pc_buff.pop_front();
-                    int64_t time_begin = lidar_data.t_buff.front();
-                    lidar_data.t_buff.pop_front();
-                    lidar_data.mtx_pc.unlock();
+                    int64_t time_begin;
+                    {
+                        std::lock_guard<std::mutex> lock(lidar_data.mtx_pc);
+                        if (lidar_data.t_buff.empty()) break;
+                        timing_.lidar_queued_max = std::max(timing_.lidar_queued_max,
+                                                          lidar_data.t_buff.size());
+                        timing_.lidar_queue_max_ms = std::max(timing_.lidar_queue_max_ms,
+                            elapsed_ms(lidar_data.arrival_buff.front()));
+                        lidar_data.arrival_buff.pop_front();
+                        pc_frame->points.swap(lidar_data.pc_buff.front());
+                        lidar_data.pc_buff.pop_front();
+                        time_begin = lidar_data.t_buff.front();
+                        lidar_data.t_buff.pop_front();
+                    }
+                    ++timing_.lidar_frames;
                     std::vector<int> indices;
                     pcl::removeNaNFromPointCloud(*pc_frame, *pc_frame, indices);
                     pc_last_ds->clear();
@@ -291,11 +329,14 @@ public:
                     }
                 }
             }            
-            if (!if_lidar_only && !imu_int_buff.empty()) {
-                m_buff.lock();
-                Eigen::aligned_vector<sensor_msgs::msg::Imu::SharedPtr> imu_buff_msg = imu_int_buff;
-                imu_int_buff.clear();
-                m_buff.unlock();
+            if (!if_lidar_only) {
+                Eigen::aligned_vector<sensor_msgs::msg::Imu::SharedPtr> imu_buff_msg;
+                {
+                    std::lock_guard<std::mutex> lock(m_buff);
+                    imu_buff_msg.swap(imu_int_buff);
+                }
+                timing_.imu_queued_max = std::max(timing_.imu_queued_max, imu_buff_msg.size());
+                timing_.imu_messages += imu_buff_msg.size();
                 for (size_t i = 0; i < imu_buff_msg.size(); i++) {
                     const auto imu_msg = imu_buff_msg[i];
                     int64_t t_ns = rclcpp::Time(imu_msg->header.stamp).nanoseconds();
@@ -307,10 +348,14 @@ public:
                 }
             }
             if(!initialization()) {
-                rate.sleep();
+                publish_processing_timing();
+                input_wakeup_.wait(generation);
                 continue;
             }
-            while (collectMeasurements()) {
+            while (running_.load() && collectMeasurements()) {
+                // Do not call back() or invent a measurement when input is sparse.
+                if (pt_meas.empty()) break;
+                const auto update_started = std::chrono::steady_clock::now();
                 int64_t max_time_ns = pt_meas.back().time_ns;
                 if (if_lidar_only) {
                     estimator_lo.propRCP(max_time_ns);
@@ -354,7 +399,13 @@ public:
                     accum_nearest_points.clear();
                     t_last_map_upd = max_time_ns;
                 }
+                const double update_ms = elapsed_ms(update_started);
+                ++timing_.updates;
+                timing_.update_total_ms += update_ms;
+                timing_.update_max_ms = std::max(timing_.update_max_ms, update_ms);
             }
+            publish_processing_timing();
+            input_wakeup_.wait(generation);
         }
         processing_thread_finished_ = true;
     }
@@ -372,6 +423,7 @@ private:
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_livox_mid360_boxi;
     rclcpp_lifecycle::LifecyclePublisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_cur_scan;
     rclcpp_lifecycle::LifecyclePublisher<estimate_msgs::msg::Estimate>::SharedPtr pub_est;
+    rclcpp_lifecycle::LifecyclePublisher<std_msgs::msg::String>::SharedPtr pub_timing;
     rclcpp_lifecycle::LifecyclePublisher<std_msgs::msg::Int64>::SharedPtr pub_start_time;
     std::shared_ptr<tf2_ros::TransformBroadcaster> br;
     const std::string frame_id = "body";
@@ -380,6 +432,38 @@ private:
     std::atomic_bool running_{false};
     std::atomic_bool processing_thread_finished_{false};
     std::shared_ptr<std::thread> processing_thread_;
+    InputWakeup input_wakeup_;
+    struct TimingWindow {
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        uint64_t updates = 0, lidar_frames = 0, imu_messages = 0;
+        size_t lidar_queued_max = 0, imu_queued_max = 0;
+        double update_total_ms = 0, update_max_ms = 0, lidar_queue_max_ms = 0;
+    } timing_;
+
+    static double elapsed_ms(std::chrono::steady_clock::time_point since) {
+        return std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - since).count();
+    }
+
+    void publish_processing_timing() {
+        const double elapsed = elapsed_ms(timing_.start);
+        if (elapsed < 1000 || !running_.load()) return;
+        std::ostringstream json;
+        json << "{\"elapsed_ms\":" << elapsed
+             << ",\"updates\":" << timing_.updates
+             << ",\"update_mean_ms\":"
+             << (timing_.updates ? timing_.update_total_ms / timing_.updates : 0)
+             << ",\"update_max_ms\":" << timing_.update_max_ms
+             << ",\"lidar_frames\":" << timing_.lidar_frames
+             << ",\"lidar_queued_max\":" << timing_.lidar_queued_max
+             << ",\"lidar_queue_max_ms\":" << timing_.lidar_queue_max_ms
+             << ",\"imu_messages\":" << timing_.imu_messages
+             << ",\"imu_queued_max\":" << timing_.imu_queued_max << "}";
+        std_msgs::msg::String msg;
+        msg.data = json.str();
+        pub_timing->publish(msg);
+        timing_ = TimingWindow{};
+    }
 
     std::string bond_topic_name_;
     std::string bond_id_;
@@ -453,6 +537,7 @@ private:
     struct LidarData {
         Eigen::aligned_deque<Eigen::aligned_vector<pcl::PointXYZINormal>> pc_buff;
         std::deque<int64_t> t_buff;
+        std::deque<std::chrono::steady_clock::time_point> arrival_buff;
         std::mutex mtx_pc;
         Eigen::aligned_deque<PointData> pt_buff;
     };
@@ -573,7 +658,8 @@ private:
     {
         m_buff.lock();
         imu_int_buff.push_back(imu_msg);
-        m_buff.unlock();        
+        m_buff.unlock();
+        input_wakeup_.notify();
     }    
 
     template<typename T>
@@ -610,7 +696,9 @@ private:
         lidar_buffs.mtx_pc.lock();
         lidar_buffs.pc_buff.push_back(pc_last->points);
         lidar_buffs.t_buff.push_back(time_begin);
-        lidar_buffs.mtx_pc.unlock();        
+        lidar_buffs.arrival_buff.push_back(std::chrono::steady_clock::now());
+        lidar_buffs.mtx_pc.unlock();
+        input_wakeup_.notify();
         last_t_ns = time_begin + max_ofs_ns;
     }    
 
@@ -657,7 +745,9 @@ private:
         lidar_buffs.mtx_pc.lock();
         lidar_buffs.pc_buff.push_back(pc_last->points);
         lidar_buffs.t_buff.push_back(time_begin);
+        lidar_buffs.arrival_buff.push_back(std::chrono::steady_clock::now());
         lidar_buffs.mtx_pc.unlock();
+        input_wakeup_.notify();
         last_t_ns = time_begin + max_ofs_ns;
     }    
 
@@ -703,7 +793,9 @@ private:
         lidar_buffs.mtx_pc.lock();
         lidar_buffs.pc_buff.push_back(pc_last->points);
         lidar_buffs.t_buff.push_back(time_begin);
-        lidar_buffs.mtx_pc.unlock();        
+        lidar_buffs.arrival_buff.push_back(std::chrono::steady_clock::now());
+        lidar_buffs.mtx_pc.unlock();
+        input_wakeup_.notify();
         last_t_ns = time_begin + max_ofs_ns;
     }
 
@@ -750,7 +842,9 @@ private:
         lidar_buffs.mtx_pc.lock();
         lidar_buffs.pc_buff.push_back(pc_last->points);
         lidar_buffs.t_buff.push_back(time_begin);
+        lidar_buffs.arrival_buff.push_back(std::chrono::steady_clock::now());
         lidar_buffs.mtx_pc.unlock();
+        input_wakeup_.notify();
         last_t_ns = time_begin + max_ofs_ns;
      }        
 
@@ -792,7 +886,9 @@ private:
         lidar_buffs.mtx_pc.lock();
         lidar_buffs.pc_buff.push_back(pc_last->points);
         lidar_buffs.t_buff.push_back(time_begin);
-        lidar_buffs.mtx_pc.unlock();        
+        lidar_buffs.arrival_buff.push_back(std::chrono::steady_clock::now());
+        lidar_buffs.mtx_pc.unlock();
+        input_wakeup_.notify();
         last_t_ns = time_begin + max_ofs_ns;
 	}     
 
@@ -832,7 +928,9 @@ private:
         lidar_buffs.mtx_pc.lock();
         lidar_buffs.pc_buff.push_back(pc_last->points);
         lidar_buffs.t_buff.push_back(time_begin);
-        lidar_buffs.mtx_pc.unlock();     
+        lidar_buffs.arrival_buff.push_back(std::chrono::steady_clock::now());
+        lidar_buffs.mtx_pc.unlock();
+        input_wakeup_.notify();
         last_t_ns = time_begin + max_ofs_ns;   
 	}      
 
@@ -870,8 +968,8 @@ private:
         if (!if_init_filter) {
             Eigen::Quaterniond q_WI = Eigen::Quaterniond::Identity();
             if (!if_lidar_only) {
+                if (imu_buff.empty()) return false;
                 Eigen::Vector3d gravity_sum(0, 0, 0);
-                m_buff.lock();
                 int buff_size = imu_buff.size();
                 int n_imu = std::min(15, buff_size);
                 for (int i = 0; i < n_imu; i++) {
@@ -880,7 +978,6 @@ private:
                 while (!imu_buff.empty() && imu_buff.front().time_ns < start_t_ns) {
                     imu_buff.pop_front();
                 }
-                m_buff.unlock();
                 gravity_sum /= n_imu;
                 Eigen::Vector3d gravity_ave = gravity_sum.normalized() * 9.81;
                 Eigen::Matrix3d R0 = CommonUtils::g2R(gravity_ave);
@@ -946,23 +1043,19 @@ private:
 
     bool collectMeasurements()
     {
-        rclcpp::Rate rate(20);
         int64_t pt_min_time = std::numeric_limits<int64_t>::max();
         int64_t pt_max_time = std::numeric_limits<int64_t>::max();            
         for (const auto& [lidar_name, lidar_data] : lidars_data) {
             if (lidar_data.pt_buff.empty()) {
-                rate.sleep();
                 return false;
             }
             pt_min_time = std::min(pt_min_time, lidar_data.pt_buff.front().time_ns);
             pt_max_time = std::min(pt_max_time, lidar_data.pt_buff.back().time_ns);
         }            
         if (pt_max_time <= spline->maxTimeNs() + dt_ns) {
-            rate.sleep();
             return false;
         }      
         if (!if_lidar_only && (imu_buff.empty() || imu_buff.back().time_ns <= spline->maxTimeNs())) {
-            rate.sleep();
             return false;
         }                   
         int64_t max_time_ns = std::min(spline->maxTimeNs(), pt_min_time + dt_ns);
@@ -1111,6 +1204,9 @@ int main(int argc, char *argv[])
     rclcpp::init(argc, argv);
     rclcpp::NodeOptions options;
     auto resple = std::make_shared<RESPLE>(options);
+    rclcpp::on_shutdown([weak = std::weak_ptr<RESPLE>(resple)] {
+        if (auto node = weak.lock()) node->request_processing_stop();
+    });
     RCLCPP_INFO_STREAM(resple->get_logger(), "RESPLE starts!");
     rclcpp::spin(resple->get_node_base_interface());
     // spin() also returns when on_activate()'s guard already called

@@ -40,6 +40,13 @@ include_directories(
 	include
 	${EIGEN3_INCLUDE_DIR}
 	${PCL_INCLUDE_DIRS})
+if(BUILD_TESTING)
+    enable_testing()
+    add_executable(test_input_wakeup test/test_input_wakeup.cpp)
+    target_link_libraries(test_input_wakeup pthread)
+    add_test(NAME input_wakeup COMMAND test_input_wakeup)
+    set_tests_properties(input_wakeup PROPERTIES TIMEOUT 15)
+endif()
 add_executable(Mapping src/Mapping.cpp)
 add_executable(RESPLE src/RESPLE.cpp include/ikd-Tree/ikd_Tree.cpp)
 	ament_target_dependencies(${PROJECT_NAME}
