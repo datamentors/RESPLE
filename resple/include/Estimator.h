@@ -2,15 +2,22 @@
 
 #include "SplineState.h"
 #include "Association.h"
+#include "LevelFloor.h"
+#include <stdexcept>
 
 template<int XSIZE>
 class Estimator
 {
+    friend struct FloorEstimatorTest;
   public:
     static const int CP_SIZE = 24;
     static const int BA_OFFSET = 24;
     static const int BG_OFFSET = 27;  
     int n_iter = 1;
+    LevelFloor level_floor;
+    // Zero retains the upstream behavior. Live navigation explicitly bounds
+    // extrapolation; reacquire after a large gap instead of corrupting the map.
+    int64_t maximum_prediction_gap_ns = 0;
 
     Estimator() {};
 
@@ -21,6 +28,7 @@ class Estimator
         for (int i = 0; i < 4; i++) {
             spl.addOneStateKnot(t0, Eigen::Vector3d::Zero());
         }        
+        level_floor.anchor(t0, q0);
         cov_sys = Q;
         cov_rcp = P;
         a_mat = Eigen::Matrix<double, XSIZE, XSIZE>::Zero();
@@ -129,6 +137,12 @@ class Estimator
 
     void propRCP(int64_t t)
     {
+        if (maximum_prediction_gap_ns > 0 && t > spl.maxTimeNs() &&
+            t - spl.maxTimeNs() > maximum_prediction_gap_ns) {
+            throw std::runtime_error("RESPLE prediction gap " +
+                std::to_string((t - spl.maxTimeNs()) / 1e6) +
+                " ms exceeds qualified horizon; restart localization");
+        }
         if (spl.maxTimeNs() >= t) {
             cov_rcp += cov_sys;
         } else {
@@ -256,6 +270,7 @@ class Estimator
                 idx_offset++;
             }
         }        
+        appendFloor(pt_meas.back().time_ns, innv, mat_cov_inv, H);
         update(innv, mat_cov_inv, H, x_prop, P_prop);
         return true;
     }           
@@ -329,7 +344,47 @@ class Estimator
                     id_imu++;
             }
         }        
+        appendFloor(pt_meas.back().time_ns, innv, mat_cov_inv, H);
         update(innv, mat_cov_inv, H, x_prop, P_prop);        
+    }
+
+    // Include the floor in the SAME iterated update as LiDAR/IMU. Each
+    // iteration uses the original propagated covariance; it is not an extra
+    // independent pose fused downstream. The spline and deskewed cloud both
+    // see this update, before insertion into the local map.
+    void appendFloor(int64_t stamp, Eigen::VectorXd& innovation,
+                     Eigen::VectorXd& inverse_variance,
+                     Eigen::Matrix<double, Eigen::Dynamic, XSIZE>& H) {
+        if (!level_floor.enabled) return;
+        Eigen::Quaterniond q;
+        Jacobian43 Jq;
+        Jacobian Jp;
+        spl.itpQuaternion(stamp, &q, nullptr, &Jq);
+        const Eigen::Vector3d p = spl.itpPosition(stamp, &Jp);
+        Eigen::Matrix<double,3,4> Dlever, Dup;
+        Quater::drotInv(level_floor.imu_to_base, q, Dlever);
+        Quater::drotInv(level_floor.imu_R_base.col(2), q, Dup);
+        const int row = innovation.rows();
+        innovation.conservativeResize(row+3);
+        inverse_variance.conservativeResize(row+3);
+        H.conservativeResize(row+3, XSIZE);
+        H.bottomRows(3).setZero();
+        innovation.tail(3) = -level_floor.residual(p, q);
+        inverse_variance.tail(3) << 1/std::pow(level_floor.height_sigma,2),
+            1/std::pow(level_floor.tilt_sigma,2), 1/std::pow(level_floor.tilt_sigma,2);
+        const int begin = spl.numKnots()-4;
+        for (size_t i=0; i<Jp.d_val_d_knot.size(); ++i) {
+            const int j = static_cast<int>(Jp.start_idx+i)-begin;
+            if (j>=0 && j<4)
+                H.block(row,6*j,1,3) = level_floor.normal.transpose()*Jp.d_val_d_knot[i];
+        }
+        for (size_t i=0; i<Jq.d_val_d_knot.size(); ++i) {
+            const int j = static_cast<int>(Jq.start_idx+i)-begin;
+            if (j<0 || j>=4) continue;
+            H.block(row,6*j+3,1,3) = level_floor.normal.transpose()*Dlever*Jq.d_val_d_knot[i];
+            H.block(row+1,6*j+3,1,3) = level_floor.tangent_x.transpose()*Dup*Jq.d_val_d_knot[i];
+            H.block(row+2,6*j+3,1,3) = level_floor.tangent_y.transpose()*Dup*Jq.d_val_d_knot[i];
+        }
     }
 
     template <int RSIZE>

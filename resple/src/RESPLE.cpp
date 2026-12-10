@@ -5,6 +5,7 @@
 #include <bondcpp/bond.hpp>
 #include <std_msgs/msg/int64.hpp>
 #include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/point_cloud.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
@@ -21,6 +22,7 @@
 #include <unistd.h>
 #include <thread>
 #include <mutex>
+#include <sstream>
 #include <boost/make_shared.hpp>
 #include <rclcpp/service.hpp>
 #include <std_srvs/srv/empty.hpp>
@@ -34,6 +36,8 @@
 #include "estimate_msgs/msg/spline.hpp"
 #include "estimate_msgs/msg/estimate.hpp"
 #include "Estimator.h"
+#include "InputWakeup.h"
+#include "InputFreshness.h"
 
 // Global rather than a RESPLE member because ikd-Tree spawns its own
 // background rebuild thread tied to this object's lifetime, independent of
@@ -57,14 +61,27 @@ public:
         bond_heartbeat_timeout_s_ = this->declare_parameter<double>("bond_heartbeat_timeout_s", 1.0);
     }
 
+    void request_processing_stop() {
+        running_ = false;
+        input_wakeup_.stop();
+    }
+
+    ~RESPLE() override {
+        request_processing_stop();
+        if (!join_processing_thread_with_timeout(5000)) {
+            _exit(1);
+        }
+    }
+
     CallbackReturn on_configure(const rclcpp_lifecycle::State &) override
     {
         readParameters();
         if (!if_lidar_only) {
             std::string imu_type = CommonUtils::readParam<std::string>(*this, "topic_imu");
-            sub_imu = this->create_subscription<sensor_msgs::msg::Imu>(imu_type, 2000000, std::bind(&RESPLE::getImuCallback, this, std::placeholders::_1));
+            sub_imu = this->create_subscription<sensor_msgs::msg::Imu>(imu_type, imu_queue_depth_, std::bind(&RESPLE::getImuCallback, this, std::placeholders::_1));
         }
         pub_est = this->create_publisher<estimate_msgs::msg::Estimate>("est_window", 50);
+        pub_timing = this->create_publisher<std_msgs::msg::String>("~/processing_timing", 5);
         // transient_local so a late-joining subscriber (e.g. a freshly
         // respawned glim_ros checking "how long has resple actually been
         // running" before it starts consuming its stream) still gets this
@@ -90,22 +107,22 @@ public:
         for (const auto& [lidar_name, lidar] : lidars) {
             if (!lidar.type.compare("Ouster")) {
                 sub_ouster = this->create_subscription<sensor_msgs::msg::PointCloud2>(
-                        lidar.topic, 200000, std::bind(&RESPLE::ousterLidarCallback<ouster_ros::Point>, this, std::placeholders::_1));
+                        lidar.topic, lidar_queue_depth_, std::bind(&RESPLE::ousterLidarCallback<ouster_ros::Point>, this, std::placeholders::_1));
             } else if (!lidar.type.compare("Mid70Avia")) {
                 sub_livox = this->create_subscription<livox_ros_driver::msg::CustomMsg>(
-                        lidar.topic, 200000, std::bind(&RESPLE::livoxLidarCallback, this, std::placeholders::_1));
+                        lidar.topic, lidar_queue_depth_, std::bind(&RESPLE::livoxLidarCallback, this, std::placeholders::_1));
             } else if (!lidar.type.compare("HAP360")) {
                 sub_livox2 = this->create_subscription<livox_ros_driver2::msg::CustomMsg>(
-                        lidar.topic, 200000, std::bind(&RESPLE::livoxLidar2Callback, this, std::placeholders::_1));
+                        lidar.topic, lidar_queue_depth_, std::bind(&RESPLE::livoxLidar2Callback, this, std::placeholders::_1));
             } else if (!lidar.type.compare("AviaResple")) {
                 sub_livox_avia = this->create_subscription<livox_interfaces::msg::CustomMsg>(
-                        lidar.topic, 200000, std::bind(&RESPLE::livoxAVIACallback, this, std::placeholders::_1));
+                        lidar.topic, lidar_queue_depth_, std::bind(&RESPLE::livoxAVIACallback, this, std::placeholders::_1));
             } else if (!lidar.type.compare("Hesai")) {
                 sub_hesai = this->create_subscription<sensor_msgs::msg::PointCloud2>(
-                        lidar.topic, 200000, std::bind(&RESPLE::hesaiLidarCallback, this, std::placeholders::_1));
+                        lidar.topic, lidar_queue_depth_, std::bind(&RESPLE::hesaiLidarCallback, this, std::placeholders::_1));
             } else if (!lidar.type.compare("Mid360Boxi")) {
                 sub_livox_mid360_boxi = this->create_subscription<sensor_msgs::msg::PointCloud2>(
-                        lidar.topic, 200000, std::bind(&RESPLE::livoxMid360BoxiCallback, this, std::placeholders::_1));
+                        lidar.topic, lidar_queue_depth_, std::bind(&RESPLE::livoxMid360BoxiCallback, this, std::placeholders::_1));
             }
         }
         return CallbackReturn::SUCCESS;
@@ -148,6 +165,7 @@ public:
         pub_est->on_activate();
         pub_start_time->on_activate();
         pub_cur_scan->on_activate();
+        pub_timing->on_activate();
 
         // A reactivation on the same still-running process (bond broke but the
         // process didn't crash) needs to redo initFilter()/build a fresh local
@@ -158,13 +176,21 @@ public:
             lidar_data.mtx_pc.lock();
             lidar_data.pc_buff.clear();
             lidar_data.t_buff.clear();
+            lidar_data.arrival_buff.clear();
             lidar_data.mtx_pc.unlock();
             lidar_data.pt_buff.clear();
         }
         pc_world.clear();
         accum_nearest_points.clear();
+        {
+            std::lock_guard<std::mutex> lock(m_buff);
+            imu_int_buff.clear();
+        }
+        imu_buff.clear();
+        imu_meas.clear();
 
         processing_thread_finished_ = false;
+        input_wakeup_.start();
         running_ = true;
         processing_thread_ = std::make_shared<std::thread>(&RESPLE::processData, this);
 
@@ -205,6 +231,7 @@ public:
     {
         stop_bond();
         running_ = false;
+        input_wakeup_.stop();
         if (!join_processing_thread_with_timeout(5000)) {
             RCLCPP_ERROR(
                 this->get_logger(),
@@ -225,6 +252,7 @@ public:
         pub_est->on_deactivate();
         pub_start_time->on_deactivate();
         pub_cur_scan->on_deactivate();
+        pub_timing->on_deactivate();
         return CallbackReturn::SUCCESS;
     }
 
@@ -240,6 +268,7 @@ public:
         pub_est.reset();
         pub_start_time.reset();
         pub_cur_scan.reset();
+        pub_timing.reset();
         br.reset();
         lidars.clear();
         lidars_data.clear();
@@ -250,6 +279,7 @@ public:
     {
         stop_bond();
         running_ = false;
+        input_wakeup_.stop();
         if (!join_processing_thread_with_timeout(5000)) {
             RCLCPP_ERROR(
                 this->get_logger(),
@@ -264,19 +294,71 @@ public:
 
     void processData()
     {
-        rclcpp::Rate rate(20);
+        try {
+            processDataChecked();
+        } catch (const std::exception& error) {
+            RCLCPP_FATAL(get_logger(), "Localization input integrity failure: %s", error.what());
+            // Stop producing estimates and require a fresh process. Continuing
+            // a spline after a long gap can insert false geometry into its map.
+            request_processing_stop();
+            // A corrupted/stalled estimator cannot safely rebuild ikd-Tree in
+            // place. Exit after the diagnostic, without racing bond timers or
+            // background tree destruction against a shutdown ROS context.
+            _exit(70);
+        }
+        processing_thread_finished_ = true;
+    }
+
+    void processDataChecked()
+    {
         int64_t max_spl_knots = 0;
         int64_t t_last_map_upd = 0;
         while (running_.load()) {
+            const auto generation = input_wakeup_.snapshot();
             for (auto& [lidar_name, lidar_data] : lidars_data) {
-                while (!lidar_data.t_buff.empty()) {
+                // Interleave input conversion with estimation instead of
+                // draining a growing raw queue before servicing IMU/state.
+                for (int frames = 0; frames < 1 && running_.load(); ++frames) {
                     pcl::PointCloud<pcl::PointXYZINormal>::Ptr pc_frame(new pcl::PointCloud<pcl::PointXYZINormal>());
-                    lidar_data.mtx_pc.lock();
-                    pc_frame->points = lidar_data.pc_buff.front();
-                    lidar_data.pc_buff.pop_front();
-                    int64_t time_begin = lidar_data.t_buff.front();
-                    lidar_data.t_buff.pop_front();
-                    lidar_data.mtx_pc.unlock();
+                    int64_t time_begin;
+                    double queue_age_ms;
+                    {
+                        std::lock_guard<std::mutex> lock(lidar_data.mtx_pc);
+                        if (lidar_data.t_buff.empty()) break;
+                        queue_age_ms = elapsed_ms(lidar_data.arrival_buff.front());
+                        timing_.lidar_queued_max = std::max(timing_.lidar_queued_max,
+                                                          lidar_data.t_buff.size());
+                        timing_.lidar_queue_max_ms = std::max(timing_.lidar_queue_max_ms,
+                            elapsed_ms(lidar_data.arrival_buff.front()));
+                        lidar_data.arrival_buff.pop_front();
+                        pc_frame->points.swap(lidar_data.pc_buff.front());
+                        lidar_data.pc_buff.pop_front();
+                        time_begin = lidar_data.t_buff.front();
+                        lidar_data.t_buff.pop_front();
+                    }
+                    const double acquisition_age_ms = (this->now().nanoseconds() - time_begin) / 1e6;
+                    const auto freshness = input_freshness(if_init_filter, acquisition_age_ms,
+                                                          queue_age_ms, maximum_input_age_ms_);
+                    if (freshness == InputFreshness::discard_startup) {
+                        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
+                            "Discarding initial LiDAR backlog before estimator initialization (age %.1f ms)",
+                            acquisition_age_ms);
+                        continue;
+                    }
+                    if (freshness == InputFreshness::restart)
+                        throw std::runtime_error("RESPLE input clock invalid: acquisition age " +
+                            std::to_string(acquisition_age_ms) + " ms, queue age " +
+                            std::to_string(queue_age_ms) + " ms; restart localization");
+                    timing_.acquisition_age_max_ms = std::max(
+                        timing_.acquisition_age_max_ms, acquisition_age_ms);
+                    if (freshness == InputFreshness::catch_up) {
+                        ++timing_.catch_up_frames;
+                        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
+                            "Catching up chronological LiDAR input (age %.1f ms, queue %.1f ms); "
+                            "original stamps and prediction-gap checks retained",
+                            acquisition_age_ms, queue_age_ms);
+                    }
+                    ++timing_.lidar_frames;
                     std::vector<int> indices;
                     pcl::removeNaNFromPointCloud(*pc_frame, *pc_frame, indices);
                     pc_last_ds->clear();
@@ -291,11 +373,14 @@ public:
                     }
                 }
             }            
-            if (!if_lidar_only && !imu_int_buff.empty()) {
-                m_buff.lock();
-                Eigen::aligned_vector<sensor_msgs::msg::Imu::SharedPtr> imu_buff_msg = imu_int_buff;
-                imu_int_buff.clear();
-                m_buff.unlock();
+            if (!if_lidar_only) {
+                Eigen::aligned_vector<sensor_msgs::msg::Imu::SharedPtr> imu_buff_msg;
+                {
+                    std::lock_guard<std::mutex> lock(m_buff);
+                    imu_buff_msg.swap(imu_int_buff);
+                }
+                timing_.imu_queued_max = std::max(timing_.imu_queued_max, imu_buff_msg.size());
+                timing_.imu_messages += imu_buff_msg.size();
                 for (size_t i = 0; i < imu_buff_msg.size(); i++) {
                     const auto imu_msg = imu_buff_msg[i];
                     int64_t t_ns = rclcpp::Time(imu_msg->header.stamp).nanoseconds();
@@ -307,10 +392,16 @@ public:
                 }
             }
             if(!initialization()) {
-                rate.sleep();
+                publish_processing_timing();
+                if (!queued_lidar()) input_wakeup_.wait(generation);
                 continue;
             }
-            while (collectMeasurements()) {
+            const auto estimation_started = std::chrono::steady_clock::now();
+            bool yielded = false;
+            while (running_.load() && collectMeasurements()) {
+                // Do not call back() or invent a measurement when input is sparse.
+                if (pt_meas.empty()) break;
+                const auto update_started = std::chrono::steady_clock::now();
                 int64_t max_time_ns = pt_meas.back().time_ns;
                 if (if_lidar_only) {
                     estimator_lo.propRCP(max_time_ns);
@@ -354,7 +445,19 @@ public:
                     accum_nearest_points.clear();
                     t_last_map_upd = max_time_ns;
                 }
+                const double update_ms = elapsed_ms(update_started);
+                ++timing_.updates;
+                timing_.update_total_ms += update_ms;
+                timing_.update_max_ms = std::max(timing_.update_max_ms, update_ms);
+                // This is a scheduling quantum, not a deadline or data drop.
+                // Resume the same chronological estimator after draining IMU.
+                if (elapsed_ms(estimation_started) >= 20.0) {
+                    yielded = true;
+                    break;
+                }
             }
+            publish_processing_timing();
+            if (!yielded && !queued_lidar()) input_wakeup_.wait(generation);
         }
         processing_thread_finished_ = true;
     }
@@ -372,6 +475,7 @@ private:
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_livox_mid360_boxi;
     rclcpp_lifecycle::LifecyclePublisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_cur_scan;
     rclcpp_lifecycle::LifecyclePublisher<estimate_msgs::msg::Estimate>::SharedPtr pub_est;
+    rclcpp_lifecycle::LifecyclePublisher<std_msgs::msg::String>::SharedPtr pub_timing;
     rclcpp_lifecycle::LifecyclePublisher<std_msgs::msg::Int64>::SharedPtr pub_start_time;
     std::shared_ptr<tf2_ros::TransformBroadcaster> br;
     const std::string frame_id = "body";
@@ -380,6 +484,49 @@ private:
     std::atomic_bool running_{false};
     std::atomic_bool processing_thread_finished_{false};
     std::shared_ptr<std::thread> processing_thread_;
+    InputWakeup input_wakeup_;
+    struct TimingWindow {
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        uint64_t updates = 0, lidar_frames = 0, imu_messages = 0, catch_up_frames = 0;
+        size_t lidar_queued_max = 0, imu_queued_max = 0;
+        double update_total_ms = 0, update_max_ms = 0, lidar_queue_max_ms = 0;
+        double acquisition_age_max_ms = 0;
+    } timing_;
+
+    bool queued_lidar() {
+        for (auto& [name, data] : lidars_data) {
+            std::lock_guard<std::mutex> lock(data.mtx_pc);
+            if (!data.t_buff.empty()) return true;
+        }
+        return false;
+    }
+
+    static double elapsed_ms(std::chrono::steady_clock::time_point since) {
+        return std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - since).count();
+    }
+
+    void publish_processing_timing() {
+        const double elapsed = elapsed_ms(timing_.start);
+        if (elapsed < 1000 || !running_.load()) return;
+        std::ostringstream json;
+        json << "{\"elapsed_ms\":" << elapsed
+             << ",\"updates\":" << timing_.updates
+             << ",\"update_mean_ms\":"
+             << (timing_.updates ? timing_.update_total_ms / timing_.updates : 0)
+             << ",\"update_max_ms\":" << timing_.update_max_ms
+             << ",\"lidar_frames\":" << timing_.lidar_frames
+             << ",\"lidar_queued_max\":" << timing_.lidar_queued_max
+             << ",\"lidar_queue_max_ms\":" << timing_.lidar_queue_max_ms
+             << ",\"acquisition_age_max_ms\":" << timing_.acquisition_age_max_ms
+             << ",\"catch_up_frames\":" << timing_.catch_up_frames
+             << ",\"imu_messages\":" << timing_.imu_messages
+             << ",\"imu_queued_max\":" << timing_.imu_queued_max << "}";
+        std_msgs::msg::String msg;
+        msg.data = json.str();
+        pub_timing->publish(msg);
+        timing_ = TimingWindow{};
+    }
 
     std::string bond_topic_name_;
     std::string bond_id_;
@@ -453,6 +600,7 @@ private:
     struct LidarData {
         Eigen::aligned_deque<Eigen::aligned_vector<pcl::PointXYZINormal>> pc_buff;
         std::deque<int64_t> t_buff;
+        std::deque<std::chrono::steady_clock::time_point> arrival_buff;
         std::mutex mtx_pc;
         Eigen::aligned_deque<PointData> pt_buff;
     };
@@ -460,6 +608,8 @@ private:
     Eigen::aligned_deque<PointData> pt_meas;    
 
     bool if_lidar_only;
+    int imu_queue_depth_ = 2000000, lidar_queue_depth_ = 200000;
+    double maximum_input_age_ms_ = 0;
     rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr sub_imu;
     Eigen::aligned_deque<ImuData> imu_buff;
     Eigen::aligned_deque<ImuData> imu_meas;
@@ -479,8 +629,10 @@ private:
     double cov_RCP_ort_old = 0.02;
     double cov_RCP_pos_new = 0.1;    
     double cov_RCP_ort_new = 0.1;    
-    double cov_sys_pos = 0.1;    
-    double cov_sys_ort = 0.01;    
+    double cov_sys_pos = 0.1;
+    double cov_sys_ort = 0.01;
+    double cov_sys_ba = 0.1;
+    double cov_sys_bg = 0.01;
     Parameters param;
     int64_t dt_ns;
     int num_points_upd;
@@ -490,6 +642,43 @@ private:
 
     void readParameters()
     {
+        // Explicit OpenMP clauses previously requested five workers even when
+        // this process had only two assigned CPUs. Preserve the upstream
+        // default, but allow a deployment to match its measured CPU budget.
+        NUM_OF_THREAD = CommonUtils::readParam<int>(*this, "processing_threads", 5);
+        if (NUM_OF_THREAD < 1 || NUM_OF_THREAD > 8)
+            throw std::invalid_argument("processing_threads must be between 1 and 8");
+        RCLCPP_INFO(get_logger(), "Localization processing workers: %d", NUM_OF_THREAD);
+        const double input_age = CommonUtils::readParam<double>(*this, "maximum_input_age_s", 0.0);
+        if (!std::isfinite(input_age) || input_age < 0 || input_age > 10)
+            throw std::invalid_argument("Invalid input age limit");
+        maximum_input_age_ms_ = input_age * 1000;
+        imu_queue_depth_ = CommonUtils::readParam<int>(*this, "imu_queue_depth", 2000000);
+        lidar_queue_depth_ = CommonUtils::readParam<int>(*this, "lidar_queue_depth", 200000);
+        if (imu_queue_depth_ <= 0 || lidar_queue_depth_ <= 0)
+            throw std::invalid_argument("Input queue depths must be positive");
+        const double prediction_gap = CommonUtils::readParam<double>(
+            *this, "maximum_prediction_gap_s", 0.0);
+        if (!std::isfinite(prediction_gap) || prediction_gap < 0 || prediction_gap > 10)
+            throw std::invalid_argument("Invalid prediction gap limit");
+        estimator_lo.maximum_prediction_gap_ns = estimator_lio.maximum_prediction_gap_ns =
+            static_cast<int64_t>(prediction_gap * 1e9);
+        LevelFloor floor;
+        floor.enabled = CommonUtils::readParam<bool>(*this, "assume_level_floor", false);
+        if (floor.enabled) {
+            const auto t = CommonUtils::readParam<std::vector<double>>(*this, "floor_imu_to_base_xyz");
+            const auto q = CommonUtils::readParam<std::vector<double>>(*this, "floor_imu_to_base_xyzw");
+            if (t.size()!=3 || q.size()!=4) throw std::invalid_argument("Floor requires IMU-to-base transform");
+            floor.imu_to_base = Eigen::Vector3d(t[0],t[1],t[2]);
+            const Eigen::Quaterniond rotation(q[3],q[0],q[1],q[2]);
+            if (!rotation.coeffs().allFinite() || std::abs(rotation.norm()-1)>1e-8)
+                throw std::invalid_argument("Invalid floor IMU-to-base rotation");
+            floor.imu_R_base = rotation.toRotationMatrix();
+            floor.height_sigma = CommonUtils::readParam<double>(*this, "floor_height_sigma_m", 0.03);
+            floor.tilt_sigma = CommonUtils::readParam<double>(*this, "floor_tilt_sigma_rad", 0.008726646259971648);
+            RCLCPP_WARN(get_logger(), "Level-floor kinematic model enabled; robot must remain on its initial plane");
+        }
+        estimator_lo.level_floor = estimator_lio.level_floor = floor;
         ds_lm_voxel = CommonUtils::readParam<float>(*this, "ds_lm_voxel");
         float ds_scan_voxel = CommonUtils::readParam<float>(*this, "ds_scan_voxel");
         ds_filter_body.setLeafSize(ds_scan_voxel, ds_scan_voxel, ds_scan_voxel);
@@ -519,6 +708,10 @@ private:
         double std_ort = CommonUtils::readParam<double>(*this, "std_sys_ort");
         cov_sys_pos = std_pos*std_pos*dt_s*dt_s;
         cov_sys_ort = std_ort*std_ort*dt_s*dt_s;
+        double std_ba = CommonUtils::readParam<double>(*this, "std_sys_ba", std_pos);
+        double std_bg = CommonUtils::readParam<double>(*this, "std_sys_bg", std_ort);
+        cov_sys_ba = std_ba*std_ba*dt_s*dt_s;
+        cov_sys_bg = std_bg*std_bg*dt_s*dt_s;
         param.coeff_cov = CommonUtils::readParam<double>(*this, "coeff_cov", 10);
 
         cube_len = CommonUtils::readParam<double>(*this, "cube_len");
@@ -544,8 +737,8 @@ private:
         Q_block_old.topLeftCorner<3, 3>() = cov_RCP_pos_old*cov_sys_pos *Eigen::Matrix3d::Identity();
         Q_block_old.bottomRightCorner<3, 3>() = cov_RCP_ort_old*cov_sys_ort *Eigen::Matrix3d::Identity();
         Eigen::Matrix<double, 6, 6> Q_block_new = Eigen::Matrix<double, 6, 6>::Zero();
-        Q_block_new.topLeftCorner<3, 3>() = cov_RCP_pos_new*cov_sys_pos *Eigen::Matrix3d::Identity();
-        Q_block_new.bottomRightCorner<3, 3>() = cov_RCP_ort_new*cov_sys_ort *Eigen::Matrix3d::Identity();        
+        Q_block_new.topLeftCorner<3, 3>() = cov_RCP_pos_new*cov_sys_ba *Eigen::Matrix3d::Identity();
+        Q_block_new.bottomRightCorner<3, 3>() = cov_RCP_ort_new*cov_sys_bg *Eigen::Matrix3d::Identity();
         Q.topLeftCorner<6, 6>() = Q_block_old;
         Q.block<6, 6>(6, 6) = Q_block_old;
         Q.block<6, 6>(12, 12) = Q_block_old;
@@ -567,7 +760,8 @@ private:
     {
         m_buff.lock();
         imu_int_buff.push_back(imu_msg);
-        m_buff.unlock();        
+        m_buff.unlock();
+        input_wakeup_.notify();
     }    
 
     template<typename T>
@@ -604,7 +798,9 @@ private:
         lidar_buffs.mtx_pc.lock();
         lidar_buffs.pc_buff.push_back(pc_last->points);
         lidar_buffs.t_buff.push_back(time_begin);
-        lidar_buffs.mtx_pc.unlock();        
+        lidar_buffs.arrival_buff.push_back(std::chrono::steady_clock::now());
+        lidar_buffs.mtx_pc.unlock();
+        input_wakeup_.notify();
         last_t_ns = time_begin + max_ofs_ns;
     }    
 
@@ -651,7 +847,9 @@ private:
         lidar_buffs.mtx_pc.lock();
         lidar_buffs.pc_buff.push_back(pc_last->points);
         lidar_buffs.t_buff.push_back(time_begin);
+        lidar_buffs.arrival_buff.push_back(std::chrono::steady_clock::now());
         lidar_buffs.mtx_pc.unlock();
+        input_wakeup_.notify();
         last_t_ns = time_begin + max_ofs_ns;
     }    
 
@@ -697,7 +895,9 @@ private:
         lidar_buffs.mtx_pc.lock();
         lidar_buffs.pc_buff.push_back(pc_last->points);
         lidar_buffs.t_buff.push_back(time_begin);
-        lidar_buffs.mtx_pc.unlock();        
+        lidar_buffs.arrival_buff.push_back(std::chrono::steady_clock::now());
+        lidar_buffs.mtx_pc.unlock();
+        input_wakeup_.notify();
         last_t_ns = time_begin + max_ofs_ns;
     }
 
@@ -744,7 +944,9 @@ private:
         lidar_buffs.mtx_pc.lock();
         lidar_buffs.pc_buff.push_back(pc_last->points);
         lidar_buffs.t_buff.push_back(time_begin);
+        lidar_buffs.arrival_buff.push_back(std::chrono::steady_clock::now());
         lidar_buffs.mtx_pc.unlock();
+        input_wakeup_.notify();
         last_t_ns = time_begin + max_ofs_ns;
      }        
 
@@ -786,7 +988,9 @@ private:
         lidar_buffs.mtx_pc.lock();
         lidar_buffs.pc_buff.push_back(pc_last->points);
         lidar_buffs.t_buff.push_back(time_begin);
-        lidar_buffs.mtx_pc.unlock();        
+        lidar_buffs.arrival_buff.push_back(std::chrono::steady_clock::now());
+        lidar_buffs.mtx_pc.unlock();
+        input_wakeup_.notify();
         last_t_ns = time_begin + max_ofs_ns;
 	}     
 
@@ -826,7 +1030,9 @@ private:
         lidar_buffs.mtx_pc.lock();
         lidar_buffs.pc_buff.push_back(pc_last->points);
         lidar_buffs.t_buff.push_back(time_begin);
-        lidar_buffs.mtx_pc.unlock();     
+        lidar_buffs.arrival_buff.push_back(std::chrono::steady_clock::now());
+        lidar_buffs.mtx_pc.unlock();
+        input_wakeup_.notify();
         last_t_ns = time_begin + max_ofs_ns;   
 	}      
 
@@ -860,12 +1066,12 @@ private:
         int64_t start_t_ns = std::numeric_limits<int64_t>::max();
         for (const auto& [lidar_name, lidar_data] : lidars_data) {
             start_t_ns = std::min(start_t_ns, std::max(lidar_data.pt_buff.front().time_ns, int64_t(0)));
-        }        
+        }
         if (!if_init_filter) {
-            Eigen::Quaterniond q_WI = Eigen::Quaterniond::Identity();   
+            Eigen::Quaterniond q_WI = Eigen::Quaterniond::Identity();
             if (!if_lidar_only) {
+                if (imu_buff.empty()) return false;
                 Eigen::Vector3d gravity_sum(0, 0, 0);
-                m_buff.lock();
                 int buff_size = imu_buff.size();
                 int n_imu = std::min(15, buff_size);
                 for (int i = 0; i < n_imu; i++) {
@@ -873,8 +1079,7 @@ private:
                 }
                 while (!imu_buff.empty() && imu_buff.front().time_ns < start_t_ns) {
                     imu_buff.pop_front();
-                }                    
-                m_buff.unlock();
+                }
                 gravity_sum /= n_imu;
                 Eigen::Vector3d gravity_ave = gravity_sum.normalized() * 9.81;
                 Eigen::Matrix3d R0 = CommonUtils::g2R(gravity_ave);
@@ -940,23 +1145,19 @@ private:
 
     bool collectMeasurements()
     {
-        rclcpp::Rate rate(20);
         int64_t pt_min_time = std::numeric_limits<int64_t>::max();
         int64_t pt_max_time = std::numeric_limits<int64_t>::max();            
         for (const auto& [lidar_name, lidar_data] : lidars_data) {
             if (lidar_data.pt_buff.empty()) {
-                rate.sleep();
                 return false;
             }
             pt_min_time = std::min(pt_min_time, lidar_data.pt_buff.front().time_ns);
             pt_max_time = std::min(pt_max_time, lidar_data.pt_buff.back().time_ns);
         }            
         if (pt_max_time <= spline->maxTimeNs() + dt_ns) {
-            rate.sleep();
             return false;
         }      
         if (!if_lidar_only && (imu_buff.empty() || imu_buff.back().time_ns <= spline->maxTimeNs())) {
-            rate.sleep();
             return false;
         }                   
         int64_t max_time_ns = std::min(spline->maxTimeNs(), pt_min_time + dt_ns);
@@ -1105,6 +1306,9 @@ int main(int argc, char *argv[])
     rclcpp::init(argc, argv);
     rclcpp::NodeOptions options;
     auto resple = std::make_shared<RESPLE>(options);
+    rclcpp::on_shutdown([weak = std::weak_ptr<RESPLE>(resple)] {
+        if (auto node = weak.lock()) node->request_processing_stop();
+    });
     RCLCPP_INFO_STREAM(resple->get_logger(), "RESPLE starts!");
     rclcpp::spin(resple->get_node_base_interface());
     // spin() also returns when on_activate()'s guard already called

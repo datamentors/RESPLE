@@ -40,6 +40,20 @@ include_directories(
 	include
 	${EIGEN3_INCLUDE_DIR}
 	${PCL_INCLUDE_DIRS})
+if(BUILD_TESTING)
+    enable_testing()
+    add_executable(test_level_floor test/test_level_floor.cpp)
+    target_compile_options(test_level_floor PRIVATE -UNDEBUG)
+    add_test(NAME level_floor_model COMMAND test_level_floor)
+    add_executable(test_floor_estimator test/test_floor_estimator.cpp)
+    ament_target_dependencies(test_floor_estimator rclcpp rclcpp_lifecycle estimate_msgs geometry_msgs)
+    target_link_libraries(test_floor_estimator ${PCL_LIBRARIES})
+    add_test(NAME floor_estimator_jacobian COMMAND test_floor_estimator)
+    add_executable(test_input_wakeup test/test_input_wakeup.cpp)
+    target_link_libraries(test_input_wakeup pthread)
+    add_test(NAME input_wakeup COMMAND test_input_wakeup)
+    set_tests_properties(input_wakeup PROPERTIES TIMEOUT 15)
+endif()
 add_executable(Mapping src/Mapping.cpp)
 add_executable(RESPLE src/RESPLE.cpp include/ikd-Tree/ikd_Tree.cpp)
 	ament_target_dependencies(${PROJECT_NAME}
