@@ -2,7 +2,12 @@ cmake_minimum_required(VERSION 3.5)
 project(resple)
 
 SET(CMAKE_BUILD_TYPE "RELEASE")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS} -std=c++17 -O3 -march=native -pthread -fopenmp -Wall -DEIGEN_INITIALIZE_MATRICES_BY_NAN")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS} -std=c++17 -O3 -pthread -fopenmp -Wall -DEIGEN_INITIALIZE_MATRICES_BY_NAN")
+# Off by default: a native build may not run on a different processor than the build machine's.
+option(BUILD_WITH_MARCH_NATIVE "Build with -march=native" OFF)
+if(BUILD_WITH_MARCH_NATIVE)
+  add_compile_options(-march=native)
+endif()
 
 find_package(ament_cmake REQUIRED)
 find_package(builtin_interfaces REQUIRED)
