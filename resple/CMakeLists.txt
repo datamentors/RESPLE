@@ -2,7 +2,12 @@ cmake_minimum_required(VERSION 3.5)
 project(resple)
 
 SET(CMAKE_BUILD_TYPE "RELEASE")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS} -std=c++17 -O3 -march=native -pthread -fopenmp -Wall -DEIGEN_INITIALIZE_MATRICES_BY_NAN")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS} -std=c++17 -O3 -pthread -fopenmp -Wall -DEIGEN_INITIALIZE_MATRICES_BY_NAN")
+# Off by default: a native build may not run on a different processor than the build machine's.
+option(BUILD_WITH_MARCH_NATIVE "Build with -march=native" OFF)
+if(BUILD_WITH_MARCH_NATIVE)
+  add_compile_options(-march=native)
+endif()
 
 find_package(ament_cmake REQUIRED)
 find_package(builtin_interfaces REQUIRED)
@@ -31,15 +36,18 @@ set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${OpenMP_C_FLAGS}")
 
 link_directories(${PCL_LIBRARY_DIRS})
 add_definitions(${PCL_DEFINITIONS})
-add_library(${PROJECT_NAME}
-    src/Mapping.cpp
-	src/RESPLE.cpp
-)
+# OFF installs only the headers, which is all glim_ext_resple_bridge needs.
+option(RESPLE_BUILD_PROGRAMS "Build the RESPLE and Mapping programs" ON)
 ament_lint_auto_find_test_dependencies()
 include_directories(
 	include
 	${EIGEN3_INCLUDE_DIR}
 	${PCL_INCLUDE_DIRS})
+if(RESPLE_BUILD_PROGRAMS)
+add_library(${PROJECT_NAME}
+    src/Mapping.cpp
+	src/RESPLE.cpp
+)
 add_executable(Mapping src/Mapping.cpp)
 add_executable(RESPLE src/RESPLE.cpp include/ikd-Tree/ikd_Tree.cpp)
 	ament_target_dependencies(${PROJECT_NAME}
@@ -71,14 +79,15 @@ target_link_libraries(Mapping
 		${PCL_LIBRARIES}
 		${YAML_CPP_LIBRARIES}
 )
-install(DIRECTORY launch
-  DESTINATION share/${PROJECT_NAME})
-install(DIRECTORY config
-  DESTINATION share/${PROJECT_NAME})
 install(TARGETS RESPLE
   DESTINATION lib/${PROJECT_NAME})
 install(TARGETS Mapping
   DESTINATION lib/${PROJECT_NAME})
+endif()
+install(DIRECTORY launch
+  DESTINATION share/${PROJECT_NAME})
+install(DIRECTORY config
+  DESTINATION share/${PROJECT_NAME})
 # Exported so glim_ext_resple_bridge can reuse SplineState.h (and its
 # utils/common_utils.h, utils/math_tools.h deps) instead of duplicating the
 # spline math.
